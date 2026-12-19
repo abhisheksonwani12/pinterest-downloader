@@ -276,7 +276,15 @@ async function extractInstagramArtifact(url: string) {
     }
 
     if (res.ok) {
-      const json = await res.json();
+      const rawText = await res.text();
+      let json: any;
+      try {
+        json = JSON.parse(rawText);
+      } catch {
+        throw new Error(
+          "Instagram returned a login/challenge page instead of media data. Your INSTAGRAM_COOKIE may be expired, invalid, or flagged for verification."
+        );
+      }
       const item = json.items?.[0];
       if (item) {
         if (item.video_versions && item.video_versions.length > 0) {
