@@ -40,20 +40,26 @@ async function resolvePinterestPinId(inputUrl: string): Promise<string | null> {
     }
   }
 
-  const match = url.match(/\/pin\/(\d+)/);
+  const match = url.match(/\/pin\/(?:[^/?#]*--)?(\d+)/);
   return match ? match[1] : null;
 }
 
 async function resolveVideoUrl(hash: string): Promise<string | null> {
+  const bases = [
+    "https://v1.pinimg.com/videos/iht/expMp4/",
+    "https://v1.pinimg.com/videos/mc/expMp4/",
+  ];
   const suffixes = ["_720w.mp4", "_t4.mp4", ".mp4", "_mobile.mp4"];
-  for (const s of suffixes) {
-    const candidate = `https://v1.pinimg.com/videos/iht/expMp4/${hash}${s}`;
-    try {
-      const head = await fetch(candidate, { method: "HEAD" });
-      if (head.ok && head.headers.get("content-type")?.includes("video")) {
-        return candidate;
-      }
-    } catch {}
+  for (const base of bases) {
+    for (const s of suffixes) {
+      const candidate = `${base}${hash}${s}`;
+      try {
+        const head = await fetch(candidate, { method: "HEAD" });
+        if (head.ok && head.headers.get("content-type")?.includes("video")) {
+          return candidate;
+        }
+      } catch {}
+    }
   }
   return null;
 }
@@ -265,7 +271,7 @@ async function extractInstagramArtifact(url: string) {
         );
       }
       throw new Error(
-        "Instagram could not access this post with your session. The post may be deleted or private."
+        "Your INSTAGRAM_COOKIE session expired or was rejected by Instagram. Update INSTAGRAM_COOKIE in Vercel Environment Variables with a fresh sessionid and redeploy."
       );
     }
 
@@ -392,11 +398,77 @@ async function extractYouTubeArtifact(url: string) {
   ).trim();
 
   if (apiKey) {
+    const trimmedKey = apiKey.trim();
+
+    // Helper for youtube-info-download-api.p.rapidapi.com (proxies/hosts MP4 without IP-lock)
+    const tryHostedRapidApi = async () => {
+      const hostedHost = "youtube-info-download-api.p.rapidapi.com";
+      const initRes = await fetch(
+        `https://${hostedHost}/ajax/download.php?format=mp4&quality=720&url=${encodeURIComponent(
+          `https://www.youtube.com/watch?v=${videoId}`
+        )}`,
+        {
+          headers: {
+            "x-rapidapi-host": hostedHost,
+            "x-rapidapi-key": trimmedKey,
+          },
+        }
+      );
+
+      if (!initRes.ok) {
+        const errText = await initRes.text();
+        if (initRes.status === 403 || initRes.status === 401) {
+          return { errorStatus: initRes.status, errorText: errText };
+        }
+        throw new Error(
+          `RapidAPI (${hostedHost}) returned HTTP ${initRes.status}: ${errText.slice(0, 150)}`
+        );
+      }
+
+      const initData = await initRes.json();
+      if (!initData.progress_url) {
+        throw new Error(`RapidAPI (${hostedHost}) did not return a progress_url.`);
+      }
+
+      for (let i = 0; i < 8; i++) {
+        await new Promise((r) => setTimeout(r, 1500));
+        const progRes = await fetch(initData.progress_url, {
+          headers: {
+            "x-rapidapi-host": hostedHost,
+            "x-rapidapi-key": trimmedKey,
+          },
+        });
+        if (!progRes.ok) continue;
+        const progData = await progRes.json();
+        if (progData.download_url && (progData.progress === 1000 || progData.success === 1)) {
+          const cleanTitle = (initData.title || `youtube_${videoId}`)
+            .replace(/[^a-zA-Z0-9_-]/g, "_")
+            .slice(0, 50);
+          return {
+            artifact: {
+              name: `${cleanTitle}.mp4`,
+              url: progData.download_url as string,
+              mediaType: "video" as const,
+            },
+          };
+        }
+      }
+      throw new Error(`RapidAPI (${hostedHost}) timed out waiting for video conversion.`);
+    };
+
+    if (host === "youtube-info-download-api.p.rapidapi.com") {
+      const hostedResult = await tryHostedRapidApi();
+      if (hostedResult.artifact) return hostedResult.artifact;
+      throw new Error(
+        `RapidAPI (${host}) ${hostedResult.errorStatus} error: Subscribe to "YouTube Info & Download API" (Free tier) on RapidAPI.`
+      );
+    }
+
     try {
-      const res = await fetch(`https://${host}/dl?id=${videoId}`, {
+      const res = await fetch(`https://${host}/dl?id=${videoId}&cgeo=US`, {
         headers: {
           "x-rapidapi-host": host,
-          "x-rapidapi-key": apiKey.trim(),
+          "x-rapidapi-key": trimmedKey,
         },
       });
 
@@ -411,6 +483,9 @@ async function extractYouTubeArtifact(url: string) {
         }
 
         if (res.status === 403) {
+          // Try hosted RapidAPI before failing in case user subscribed to youtube-info-download-api
+          const hostedResult = await tryHostedRapidApi();
+          if (hostedResult.artifact) return hostedResult.artifact;
           throw new Error(
             `RapidAPI (${host}) 403 Forbidden: "${parsedMsg}". Make sure you clicked "Subscribe to Test" (Free Plan) for this API on RapidAPI.`
           );
@@ -453,14 +528,43 @@ async function extractYouTubeArtifact(url: string) {
         json.data?.link;
 
       if (directUrl) {
-        const cleanTitle = (json.title || `youtube_${videoId}`)
-          .replace(/[^a-zA-Z0-9_-]/g, "_")
-          .slice(0, 50);
-        return {
-          name: `${cleanTitle}.mp4`,
-          url: directUrl,
-          mediaType: "video" as const,
-        };
+        // Verify the CDN URL is not IP-locked to RapidAPI's server IP (which causes 403 in browser/proxy)
+        let isAccessible = true;
+        if (directUrl.includes("googlevideo.com")) {
+          try {
+            const probe = await fetch(directUrl, {
+              headers: {
+                Range: "bytes=0-0",
+                "User-Agent":
+                  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+              },
+            });
+            if (probe.status === 403) {
+              isAccessible = false;
+            }
+          } catch {
+            isAccessible = false;
+          }
+        }
+
+        if (isAccessible) {
+          const cleanTitle = (json.title || `youtube_${videoId}`)
+            .replace(/[^a-zA-Z0-9_-]/g, "_")
+            .slice(0, 50);
+          return {
+            name: `${cleanTitle}.mp4`,
+            url: directUrl,
+            mediaType: "video" as const,
+          };
+        }
+
+        // Fall back to hosted RapidAPI if googlevideo.com rejected Vercel's IP with 403
+        const hostedResult = await tryHostedRapidApi();
+        if (hostedResult.artifact) return hostedResult.artifact;
+
+        throw new Error(
+          `RapidAPI (${host}) returned a YouTube CDN link locked to RapidAPI's server IP (403 Forbidden). Subscribe to the free "YouTube Info & Download API" (youtube-info-download-api.p.rapidapi.com) on RapidAPI using your same key, and it will work automatically.`
+        );
       }
 
       throw new Error(
